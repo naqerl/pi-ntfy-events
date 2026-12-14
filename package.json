@@ -1,0 +1,40 @@
+{
+  "name": "pi-ntfy-events",
+  "version": "1.0.0",
+  "description": "Feed an always-running pi session from ntfy topics, activated by a .ntfy-events.json in the working directory",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/naqerl/pi-ntfy-events.git"
+  },
+  "homepage": "https://github.com/naqerl/pi-ntfy-events#readme",
+  "bugs": {
+    "url": "https://github.com/naqerl/pi-ntfy-events/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "ntfy",
+    "notifications"
+  ],
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./extensions/ntfy-events.ts"
+    ]
+  },
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test --test-force-exit test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.6"
+  }
+}
