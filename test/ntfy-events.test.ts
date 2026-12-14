@@ -605,7 +605,7 @@ test("exhausted retries nudge the agent exactly once, with the evidence to fix i
 	assert.match(text, /tmux kill-session|systemctl --user stop/, "how to stop the holder");
 	assert.match(text, /pi-ntfy-events 1\.0\.0|version\s+1\.0\.0/);
 	assert.ok(text.length <= 2_000, `nudge must stay under 2000 chars, got ${text.length}`);
-	for (const line of text.split("\n")) assert.ok(line.length <= 100, `line over 100 chars: ${line}`);
+	for (const line of text.split("\n")) assert.ok(line.length < 100, `line too long: ${line}`);
 
 	// Another give-up window inside the cooldown: still one nudge.
 	await settle(400);

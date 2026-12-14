@@ -695,7 +695,7 @@ class NtfyEvents {
 		/** One labelled field, wrapped so that no line reaches 100 characters. */
 		const field = (label: string, value: string) => {
 			const pad = label.padEnd(10);
-			const width = Math.max(40, 100 - pad.length);
+			const width = Math.max(40, 99 - pad.length); // strictly under 100 columns
 			let rest = value.replace(/\s+/g, " ").trim();
 			do {
 				lines.push(pad + rest.slice(0, width));
