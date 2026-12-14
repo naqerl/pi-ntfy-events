@@ -58,6 +58,8 @@ listen, and start (or restart) `pi` there:
 | `stateDir` | `"state"` | Where the ledger and cursor live, relative to the working directory unless absolute. |
 | `showStatus` | `true` | Draw the `ntfy ● …` status line. |
 | `headless` | `false` | Subscribe from a process with no UI (`pi -p`, RPC). |
+| `idleTimeoutSeconds` | `120` | Abort and reconnect a stream that delivers no line at all — keepalives included — for this long. `0` disables the watchdog. |
+| `coldStartWindow` | `"30m"` | `since` used when a stream has **no cursor yet**: replay that much of the server cache instead of subscribing live-only. ntfy duration syntax (`30m`, `12h`, `1d`, `all`); `""` disables catch-up. |
 
 An explicit list **replaces** a default list rather than adding to it, so
 `"ignoreTitlePrefix": ["plan:"]` stops ignoring `Approve?`. Use the full list
@@ -85,11 +87,51 @@ Delivery options are fixed to `triggerTurn: true` and
 `expandPromptTemplates: false`, so a notification body can never expand into a
 prompt template.
 
+A batch that came out of the server cache on a cursorless start says so in its
+header — `Catch-up after a gap — these are older than this session` (or names
+the replayed ids when the batch also holds live messages). The `<ntfy …>`
+wrapper is never touched: `time`, `title` and body stay exactly as published.
+
+## Losing the stream, and recovering by itself
+
+A subscription that dies quietly is worse than one that is visibly down, so the
+extension treats silence as a fault:
+
+1. **Liveness watchdog.** Every parsed line resets a timer, and that includes
+   ntfy keepalives (which arrive roughly every 45 s), not just `event: message`.
+   If nothing at all arrives for `idleTimeoutSeconds` (default 120) the stream is
+   aborted (`stream silent for 120s — reconnecting`) and the normal backoff loop
+   reconnects from the cursor. The 30-minute recycle is separate and stays, as a
+   slow backstop against a socket that keeps dribbling keepalives but no events.
+2. **Cold-start catch-up.** A state directory with no cursor used to subscribe
+   live-only, silently dropping everything the server already had cached. It now
+   connects with `since=<coldStartWindow>` (default `30m`) and marks those
+   messages as replayed in the batch header. Dedupe is unchanged: the same id is
+   never delivered twice, and the cursor still advances for ignored messages.
+3. **Gap accounting.** When a stream ends and the next one is established, one
+   line is appended to `stateDir/ntfy-gaps.jsonl`:
+   `{"at": "2026-12-14T09:47:48Z", "slug": "ntfy.naqerl.com__pi", "gap_ms": 4021000, "cursor": "U5nwqViHD8b5"}`.
+   `/ntfy-status` shows `reconnects`, `replayed`, `gaps` and `lastFrameAgeMs`, so
+   a hole is a number rather than a hunch.
+4. **Single engine per state directory.** Starting takes
+   `stateDir/ntfy-engine.lock` with the pid and start time; a lock whose pid is
+   gone is stale and taken over. A second engine — the common case being the same
+   file both passed as `-e` and discovered through the package — stays idle, says
+   so in its status line and `/ntfy-status`, and opens no socket at all, because
+   two engines on one cursor would each miss what the other advanced past and
+   could deliver the same notification twice.
+
+Recovery is therefore: any interruption becomes a reconnect with a cursor, any
+reconnect leaves a gap record, and a fresh start replays instead of skipping.
+Nothing here needs a restart of `pi`.
+
 ## Commands
 
-- `/ntfy-status` — connections per server, cursor id and age, counts
-  (ingested / batches / delivered / skipped), queue length, last error, and —
-  when idle — the exact reason it is idle.
+- `/ntfy-status` — connections per server, cursor id and age, last frame age,
+  counts (ingested / batches / delivered / skipped), liveness
+  (`lastFrameAgeMs`, `reconnects`, `replayed`, `gaps`), queue length, last
+  error, and — when idle — the exact reason it is idle (no config file, off by
+  environment, headless, or another engine holding the lock).
 - `/ntfy-pause` — stop ingesting into the chat; events keep streaming and are
   buffered, and resuming flushes them on the next debounce.
 
@@ -100,18 +142,23 @@ Inside `stateDir` (only created once the extension is actually active):
 ```
 ntfy-seen.jsonl    {id, topic, at}  — recent ids, so a restart does not replay
 ntfy-cursor.json   {slug: {since, updatedAt}} — where each stream resumes
+ntfy-gaps.jsonl    {at, slug, gap_ms, cursor} — one line per hole between streams
+ntfy-engine.lock   {pid, startedAt, config} — single-engine guard
 ```
 
 The cursor advances for every message seen, including ignored ones; otherwise a
-restart would replay them. The ledger keeps its most recent 5,000 entries.
+restart would replay them. The ledger keeps its most recent 5,000 entries, and
+the gap log is trimmed once it passes 256 KiB (keeping the newest 2,000 lines).
 
 ## Behaviour details
 
 - One stream per server, ndjson (`/topics/json?since=<id>`), recycled every 30
   minutes because a half-open socket swallows events; reconnects back off 2 s →
-  60 s.
-- Duplicate ids (across reconnects, or after a restart) are dropped via the
-  ledger.
+  60 s. A silent stream is caught much sooner by `idleTimeoutSeconds` (120 s).
+- A cursorless start, or a reconnect before any message arrived, uses
+  `since=<coldStartWindow>`; once a cursor exists it always wins.
+- Duplicate ids (across reconnects, after a restart, or replayed from the cache)
+  are dropped via the ledger.
 - A message with an empty body is recorded and skipped — ntfy uses those to
   carry actions only.
 - The queue is capped at 500 pending events; the oldest is dropped first.
@@ -134,4 +181,7 @@ npm test          # node --test on Node >= 22.6 (runs .ts directly)
 ```
 
 The suite stubs `fetch` with an endless ndjson stream and stubs the pi/context
-surface, so it needs no network and finishes in well under a second.
+surface, so it needs no network and finishes in under ten seconds. The slow part
+is deliberate: one test holds a stream open with keepalives and then goes quiet
+to prove the watchdog fires, another lets the server close a stream to prove the
+gap record is written — both wait out the real 2 s reconnect backoff.
