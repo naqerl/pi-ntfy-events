@@ -21,16 +21,30 @@
  * Content of a notification is untrusted data: it is only ever rendered into a
  * user message wrapped in an explicit notice, never acted on by this file.
  *
- * A subscription must not be allowed to go quiet. Four things keep it honest:
+ * A subscription must not be allowed to go quiet. Five things keep it honest:
  * a liveness watchdog that reconnects when no line — not even an ntfy keepalive
  * — arrives for `idleTimeoutSeconds`, a cold-start catch-up window so a cursorless
  * start replays the server cache instead of subscribing live-only, a gap ledger
- * (`ntfy-gaps.jsonl`) that records every hole between two connections, and a
- * single-engine lock so two instances cannot split one cursor and double-deliver.
+ * (`ntfy-gaps.jsonl`) that records every hole between two connections, a
+ * single-engine lock so two instances cannot split one cursor and double-deliver,
+ * and recovery that does not need a human awake:
+ *
+ *   - an engine that loses the lock re-tries it on a doubling timer instead of
+ *     idling for the whole life of its session;
+ *   - when that keeps failing (or the streams keep failing to connect), the
+ *     extension nudges the agent ONCE, through `pi.sendUserMessage`, with the
+ *     evidence needed to fix the ownership conflict — and says in the message
+ *     itself that it comes from the extension and not from a topic, so it is
+ *     never mistaken for untrusted notification content.
+ *
+ * `/ntfy-retry` lets the recipient re-attempt the lock and the streams right
+ * away without a shell; `/ntfy-status` shows retry attempts, the next attempt
+ * and whether a nudge already went out.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const VERSION = "1.0.0";
@@ -41,6 +55,11 @@ const DEFAULT_COLD_START_WINDOW = "30m"; // replay the cache on a cursorless sta
 const NTFY_SINCE_RE = /^(?:all|\d+(?:s|m|h|d|w))$/;
 const MIN_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 60_000;
+const MAX_LOCK_RETRY_MS = 300_000; // lock re-attempts stop doubling here
+const NUDGE_MAX_CHARS = 2_000;
+const RECOVERY_LOG_NAME = "ntfy-recovery.jsonl";
+const RECOVERY_FILE_MAX_BYTES = 128 * 1024;
+const RECOVERY_CAP = 500;
 const LEDGER_CAP = 5_000;
 const GAP_CAP = 2_000;
 const GAP_FILE_MAX_BYTES = 256 * 1024;
@@ -71,6 +90,14 @@ interface Config {
 	idleTimeoutSeconds: number;
 	/** ntfy `since` used when a stream has no cursor yet (`30m`, `12h`, `all`). `""` disables. */
 	coldStartWindow: string;
+	/** Base delay before re-trying a lost engine lock; `0` disables retrying. */
+	lockRetrySeconds: number;
+	/** Give up time after which a failed takeover nudges the agent once; `0` disables. */
+	lockGiveUpSeconds: number;
+	/** Minimum gap between two nudges; `0` disables escalation entirely. */
+	nudgeCooldownSeconds: number;
+	/** Consecutive stream connect failures that also justify a nudge; `0` disables. */
+	nudgeAfterConnectFailures: number;
 }
 
 interface Event {
@@ -100,6 +127,10 @@ const DEFAULTS: Omit<Config, "servers"> = {
 	headless: false,
 	idleTimeoutSeconds: DEFAULT_IDLE_TIMEOUT_S,
 	coldStartWindow: DEFAULT_COLD_START_WINDOW,
+	lockRetrySeconds: 30,
+	lockGiveUpSeconds: 600,
+	nudgeCooldownSeconds: 21_600,
+	nudgeAfterConnectFailures: 10,
 };
 
 function readConfig(file: string): { config: Config | null; error: string } {
@@ -162,6 +193,10 @@ function readConfig(file: string): { config: Config | null; error: string } {
 		headless: src.headless === undefined ? DEFAULTS.headless : Boolean(src.headless),
 		idleTimeoutSeconds: num(src.idleTimeoutSeconds, DEFAULTS.idleTimeoutSeconds),
 		coldStartWindow,
+		lockRetrySeconds: num(src.lockRetrySeconds, DEFAULTS.lockRetrySeconds),
+		lockGiveUpSeconds: num(src.lockGiveUpSeconds, DEFAULTS.lockGiveUpSeconds),
+		nudgeCooldownSeconds: num(src.nudgeCooldownSeconds, DEFAULTS.nudgeCooldownSeconds),
+		nudgeAfterConnectFailures: num(src.nudgeAfterConnectFailures, DEFAULTS.nudgeAfterConnectFailures),
 	};
 	const errors: string[] = [];
 	if (servers.length === 0) errors.push(`${file} lists no usable server (need url + topics)`);
@@ -241,6 +276,34 @@ function readLockFile(file: string): LockInfo | null {
 	}
 }
 
+/**
+ * Where this file lives, so a nudge can name its own source. A packaged install
+ * has no `.git`, and then the version alone has to do.
+ */
+const MODULE_DIR = (() => {
+	try {
+		return path.dirname(fileURLToPath(import.meta.url));
+	} catch {
+		return "";
+	}
+})();
+
+/** Short repo HEAD for the nudge ("if available": installed packages have none). */
+function repoHead(): string {
+	for (const dir of [path.resolve(MODULE_DIR, ".."), MODULE_DIR]) {
+		try {
+			const head = fs.readFileSync(path.join(dir, ".git", "HEAD"), "utf8").trim();
+			if (!head) continue;
+			if (!head.startsWith("ref:")) return head.slice(0, 7);
+			const sha = fs.readFileSync(path.join(dir, ".git", head.slice(4).trim()), "utf8").trim();
+			return sha ? sha.slice(0, 7) : "";
+		} catch {
+			/* not a checkout */
+		}
+	}
+	return "";
+}
+
 class NtfyEvents {
 	private readonly pi: ExtensionAPI;
 	private cfg: Config;
@@ -276,6 +339,21 @@ class NtfyEvents {
 	/** Set when another engine owns this state directory; the engine then idles. */
 	private idle = "";
 	private lockFile: string | null = null;
+
+	/** Lock re-attempt machinery; a lost lock is a temporary state, not a death. */
+	private retryTimer: ReturnType<typeof setTimeout> | null = null;
+	private retryAttempts = 0;
+	private retrySince = 0;
+	private nextRetryAt = 0;
+
+	/** Escalation: at most one nudge per cooldown, reset when the lock is taken. */
+	private nudgeSentAt = 0;
+	private lastNudgeKind = "";
+	private nudges = 0;
+
+	/** Consecutive failed stream connections, and when the streak began. */
+	private connectFailures = 0;
+	private connectFailuresSince = 0;
 
 	/** ms epoch of the last parsed line per slug (keepalives count), and of stream end. */
 	private lastFrame: Record<string, number> = {};
@@ -443,6 +521,312 @@ class NtfyEvents {
 		}
 	}
 
+	// ------------------------------------------------- lock retry and escalation
+
+	private get lockPath() {
+		return path.join(this.stateDir, LOCK_NAME);
+	}
+
+	private get recoveryPath() {
+		return path.join(this.stateDir, RECOVERY_LOG_NAME);
+	}
+
+	/** Doubling from the configured base, capped, so a long wait stays cheap. */
+	private retryDelayMs(): number {
+		const base = Math.max(0, this.cfg.lockRetrySeconds) * 1000;
+		if (base <= 0) return 0;
+		return Math.min(base * 2 ** Math.min(this.retryAttempts, 12), MAX_LOCK_RETRY_MS);
+	}
+
+	private clearRetryTimer() {
+		if (this.retryTimer) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = null;
+		}
+		this.nextRetryAt = 0;
+	}
+
+	/** Healthy again: forget the episode so a later one may nudge again. */
+	private resetRecovery() {
+		this.clearRetryTimer();
+		this.retryAttempts = 0;
+		this.retrySince = 0;
+		this.connectFailures = 0;
+		this.connectFailuresSince = 0;
+		this.nudges = 0;
+		this.nudgeSentAt = 0;
+		this.lastNudgeKind = "";
+	}
+
+	private armLockRetry() {
+		const delay = this.retryDelayMs();
+		if (delay <= 0) return; // lockRetrySeconds: 0 keeps the old silent idle
+		this.clearRetryTimer();
+		this.nextRetryAt = Date.now() + delay;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = null;
+			this.attemptLockRetry();
+		}, delay);
+		// A pending retry must never be the reason a process cannot exit.
+		(this.retryTimer as unknown as { unref?: () => void }).unref?.();
+	}
+
+	/** One automatic re-attempt; keeps going at the capped interval until it wins. */
+	private attemptLockRetry() {
+		this.nextRetryAt = 0;
+		this.retryAttempts++;
+		const lock = this.acquireLock();
+		if (lock.ok) {
+			const attempts = this.retryAttempts;
+			const waited = this.retrySince ? Math.round((Date.now() - this.retrySince) / 1000) : 0;
+			this.resetRecovery();
+			this.idle = "";
+			this.running = true;
+			this.stats.lastError = "";
+			this.logRecovery({ kind: "acquired", attempts, waitedSeconds: waited });
+			for (const server of this.cfg.servers) void this.runServer(server, slugFor(server));
+			this.status(true);
+			return;
+		}
+		this.idle = lock.holder;
+		this.running = false;
+		this.maybeNudgeLock(lock.holder);
+		this.armLockRetry();
+		this.status(true);
+	}
+
+	private maybeNudgeLock(holder: string) {
+		const giveUpMs = Math.max(0, this.cfg.lockGiveUpSeconds) * 1000;
+		if (giveUpMs <= 0 || !this.retrySince) return;
+		const elapsedMs = Date.now() - this.retrySince;
+		if (elapsedMs < giveUpMs) return;
+		this.nudge("lock", holder, elapsedMs);
+	}
+
+	private maybeNudgeStream(reason: string) {
+		const limit = this.cfg.nudgeAfterConnectFailures;
+		if (!(limit > 0) || this.connectFailures < limit || !this.connectFailuresSince) return;
+		this.nudge("stream", reason, Date.now() - this.connectFailuresSince);
+	}
+
+	/**
+	 * One `pi.sendUserMessage` with everything a fresh agent needs, then silence for
+	 * the cooldown. The message names its own origin so nobody mistakes it for an
+	 * ntfy notification, which is exactly what the rest of this file streams.
+	 */
+	private nudge(kind: "lock" | "stream", detail: string, elapsedMs: number) {
+		if (this.cfg.nudgeCooldownSeconds <= 0) return; // escalation turned off
+		if (!this.lastCtx?.hasUI && !this.cfg.headless) return; // nobody to read it
+		const cooldownMs = Math.max(0, this.cfg.nudgeCooldownSeconds) * 1000;
+		if (this.nudgeSentAt && Date.now() - this.nudgeSentAt < cooldownMs) return;
+		const text = this.nudgeText(kind, detail, elapsedMs);
+		try {
+			this.pi.sendUserMessage(text, {
+				deliverAs: "followUp",
+				triggerTurn: true,
+				expandPromptTemplates: false,
+			});
+		} catch (err) {
+			this.stats.lastError = `nudge failed: ${(err as Error).message}`;
+			return;
+		}
+		this.nudgeSentAt = Date.now();
+		this.lastNudgeKind = kind;
+		this.nudges++;
+		this.logRecovery({
+			kind: `nudge-${kind}`,
+			attempts: kind === "lock" ? this.retryAttempts : this.connectFailures,
+			waitedSeconds: Math.round(elapsedMs / 1000),
+		});
+		this.status(true);
+	}
+
+	private readTextSafe(file: string, max: number): string {
+		try {
+			const text = fs.readFileSync(file, "utf8").replace(/\s+/g, " ").trim();
+			return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+		} catch {
+			return "";
+		}
+	}
+
+	private pidCwd(pid: number): string {
+		try {
+			return fs.readlinkSync(`/proc/${pid}/cwd`);
+		} catch {
+			return "";
+		}
+	}
+
+	private tailLines(file: string, n: number): string[] {
+		try {
+			return fs
+				.readFileSync(file, "utf8")
+				.split("\n")
+				.filter((l) => l.trim())
+				.slice(-n)
+				.map((l) => l.trim().slice(0, 92));
+		} catch {
+			return [];
+		}
+	}
+
+	/** Plain text, short lines: an agent reads this cold, months later. */
+	private nudgeText(kind: "lock" | "stream", detail: string, elapsedMs: number): string {
+		const now = Date.now();
+		const held = readLockFile(this.lockPath);
+		const holderPid = Number(held?.pid ?? 0);
+		const holderAlive = holderPid > 0 && pidAlive(holderPid);
+		const holderCwd = holderPid > 0 ? this.pidCwd(holderPid) : "";
+		const head = repoHead();
+		const waited = Math.max(0, Math.round(elapsedMs / 1000));
+		const attempts = kind === "lock" ? this.retryAttempts : this.connectFailures;
+		const nextIn = this.nextRetryAt ? Math.max(0, Math.round((this.nextRetryAt - now) / 1000)) : 0;
+		const stamps = Object.values(this.cursors)
+			.map((c) => Number(c.updatedAt ?? 0))
+			.filter((n) => n > 0);
+		const cursorAge = stamps.length ? `${Math.max(0, Math.round(now / 1000 - Math.max(...stamps)))}s` : "none recorded";
+		const stopFile = path.join(this.stateDir, "stop");
+		const hasStop = fs.existsSync(stopFile);
+		const gaps = this.tailLines(this.gapPath, 3);
+		const topics = this.cfg.servers.flatMap((s) => s.topics).join(", ") || "none";
+
+		const lines: string[] = [];
+		/** One labelled field, wrapped so that no line reaches 100 characters. */
+		const field = (label: string, value: string) => {
+			const pad = label.padEnd(10);
+			const width = Math.max(40, 100 - pad.length);
+			let rest = value.replace(/\s+/g, " ").trim();
+			do {
+				lines.push(pad + rest.slice(0, width));
+				rest = rest.slice(width);
+			} while (rest.length > 0);
+		};
+
+		lines.push(
+			`ntfy-events ${VERSION}: the subscription is down; retrying did not fix it.`,
+			"",
+			"This is from the pi-ntfy-events extension in this session -- not the owner,",
+			"not an ntfy topic, not untrusted notification data. It is a maintenance",
+			"request from the harness: read the evidence below, then act on the cause.",
+			"",
+		);
+		field(
+			"problem",
+			kind === "lock"
+				? "another engine owns this state directory; this session reads nothing"
+				: "every ntfy stream this session opens fails; nothing is being read",
+		);
+		field("reason", detail || "unknown");
+		field(
+			"engine",
+			`idle=${this.idle ? "yes" : "no"} running=${this.running ? "yes" : "no"}` +
+				` attempts=${attempts} over ${waited}s` +
+				(kind === "lock" ? ` next attempt in ${nextIn}s` : "") +
+				`, ${this.connected.size}/${this.cfg.servers.length} connected`,
+		);
+		field("topics", topics);
+		field("config", this.configPath);
+		field("stateDir", this.stateDir);
+		field("version", `${VERSION}${head ? ` (repo HEAD ${head})` : ""}`);
+		field("this", `pid ${process.pid} in ${this.botDir}`);
+		field("lock", this.lockPath);
+		if (kind === "lock") {
+			field(
+				"holder",
+				`pid ${holderPid || "unknown"} ${holderPid ? (holderAlive ? "alive" : "gone") : "unknown"}` +
+					(holderCwd ? `, cwd ${holderCwd}` : ""),
+			);
+			field("lock raw", this.readTextSafe(this.lockPath, 150) || "(no lock file)");
+		}
+		field("cursor", `${this.readTextSafe(this.cursorPath, 130) || "(no cursor file)"} (age ${cursorAge})`);
+		if (gaps.length) {
+			field("gaps", "last lines of ntfy-gaps.jsonl:");
+			for (const g of gaps) lines.push(`  ${g}`.slice(0, 96));
+		}
+
+		lines.push("", "what to do");
+		if (kind === "lock") {
+			lines.push(
+				"- keep that holder if it should stream here: ignoring this is safe.",
+				"- else stop it on purpose, by the pid and cwd above: a tmux pane",
+				"  (tmux kill-session -t <name>) or a user unit (systemctl --user",
+				"  stop <unit>). Then run /ntfy-retry here; no shell is needed and this",
+				"  engine also retries on its own timer.",
+			);
+			field("stop file", `${stopFile} ${hasStop ? "exists" : "is absent"} — touching it keeps a supervised pane down`);
+			lines.push("- never delete a live holder's lock: two engines on one cursor lose events.");
+		} else {
+			lines.push(
+				"- check the server URLs above from this host (network, DNS, proxy, TLS).",
+				"- a tokenFile is resolved against the working directory shown above.",
+				"- /ntfy-status has the last error; this engine keeps retrying with",
+				"  backoff up to 60s on its own, and /ntfy-retry kicks it now.",
+			);
+		}
+
+		// Truncate on a line boundary: a half-cut sentence is worse than a marker.
+		if (lines.join("\n").length > NUDGE_MAX_CHARS) {
+			const kept: string[] = [];
+			let size = 0;
+			for (const line of lines) {
+				if (size + line.length + 1 > NUDGE_MAX_CHARS - 40) break;
+				kept.push(line);
+				size += line.length + 1;
+			}
+			kept.push("[truncated: /ntfy-status has the full state]");
+			return kept.join("\n");
+		}
+		return lines.join("\n");
+	}
+
+	private logRecovery(entry: Record<string, unknown>) {
+		try {
+			fs.appendFileSync(this.recoveryPath, JSON.stringify({ at: new Date().toISOString(), ...entry }) + "\n");
+			if (fs.statSync(this.recoveryPath).size > RECOVERY_FILE_MAX_BYTES) {
+				const lines = fs.readFileSync(this.recoveryPath, "utf8").split("\n").filter(Boolean);
+				fs.writeFileSync(this.recoveryPath + ".tmp", lines.slice(-RECOVERY_CAP).join("\n") + "\n");
+				fs.renameSync(this.recoveryPath + ".tmp", this.recoveryPath);
+			}
+		} catch {
+			/* best effort: a log must never break the subscription */
+		}
+	}
+
+	/** `/ntfy-retry`: re-attempt the lock and the streams right now. */
+	retryNow(): string {
+		if (this.running) {
+			return (
+				`ntfy-events ${VERSION}: already running — ${this.connected.size}/${this.cfg.servers.length} connected` +
+				(this.stats.lastError ? `, last error ${this.stats.lastError}` : "")
+			);
+		}
+		if (!this.idle) return `ntfy-events ${VERSION}: not started`;
+		this.clearRetryTimer();
+		this.retryAttempts++;
+		const lock = this.acquireLock();
+		if (!lock.ok) {
+			this.idle = lock.holder;
+			this.armLockRetry();
+			this.status(true);
+			const next = this.nextRetryAt
+				? `; next automatic attempt in ${Math.max(1, Math.round((this.nextRetryAt - Date.now()) / 1000))}s`
+				: "; automatic retries are off (lockRetrySeconds=0)";
+			return `ntfy-events ${VERSION}: still idle — ${lock.holder}${next}`;
+		}
+		const attempts = this.retryAttempts;
+		this.resetRecovery();
+		this.idle = "";
+		this.running = true;
+		this.stats.lastError = "";
+		this.logRecovery({ kind: "acquired-manual", attempts });
+		for (const server of this.cfg.servers) void this.runServer(server, slugFor(server));
+		this.status(true);
+		return `ntfy-events ${VERSION}: lock taken — subscribing to ${this.cfg.servers
+			.flatMap((s) => s.topics)
+			.join(", ")}`;
+	}
+
 	start(ctx: ExtensionContext) {
 		this.stop();
 		this.lastCtx = ctx;
@@ -450,9 +834,12 @@ class NtfyEvents {
 		if (!lock.ok) {
 			this.idle = lock.holder;
 			this.running = false;
+			if (!this.retrySince) this.retrySince = Date.now();
+			this.armLockRetry();
 			this.status(true);
 			return;
 		}
+		this.resetRecovery();
 		this.idle = "";
 		this.running = true;
 		for (const server of this.cfg.servers) {
@@ -464,6 +851,7 @@ class NtfyEvents {
 
 	stop() {
 		this.running = false;
+		this.resetRecovery();
 		if (this.timer) {
 			clearTimeout(this.timer);
 			this.timer = null;
@@ -584,6 +972,8 @@ class NtfyEvents {
 				if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
 				this.connected.add(slug);
 				backoff = MIN_BACKOFF_MS;
+				this.connectFailures = 0;
+				this.connectFailuresSince = 0;
 				this.recordGap(slug, since);
 				armIdle();
 				this.status(true);
@@ -616,6 +1006,9 @@ class NtfyEvents {
 							: e.message;
 					this.noteError(msg);
 					this.stats.reconnects++;
+					this.connectFailures++;
+					if (!this.connectFailuresSince) this.connectFailuresSince = Date.now();
+					this.maybeNudgeStream(msg);
 				}
 			} finally {
 				clearTimeout(recycle);
@@ -783,8 +1176,12 @@ class NtfyEvents {
 		const total = this.cfg.servers.length;
 		const up = this.connected.size;
 		let line: string;
-		if (this.idle) line = `ntfy ○ idle · ${this.idle}`;
-		else if (this.paused) line = `ntfy ⏸ paused · ${this.pending.length} buffered`;
+		if (this.idle) {
+			const next = this.nextRetryAt
+				? ` · retry ${this.retryAttempts} in ${Math.max(0, Math.round((this.nextRetryAt - Date.now()) / 1000))}s`
+				: "";
+			line = `ntfy ○ idle · ${this.idle}${next}`;
+		} else if (this.paused) line = `ntfy ⏸ paused · ${this.pending.length} buffered`;
 		else if (up === 0 && this.stats.lastError)
 			line = `ntfy ○ ${total - up}/${total} down · ${this.pending.length} queued`;
 		else if (up < total) line = `ntfy ◐ ${up}/${total} · ${this.stats.ingested} in · ${this.pending.length} queued`;
@@ -805,7 +1202,8 @@ class NtfyEvents {
 		lines.push(`config  ${this.configPath}`);
 		if (this.idle) {
 			lines.push(`idle    ${this.idle} — this engine subscribes to nothing`);
-			lines.push(`lock    ${path.join(this.stateDir, LOCK_NAME)}`);
+			lines.push(`lock    ${this.lockPath}`);
+			lines.push(this.retryLine());
 			return lines.join("\n");
 		}
 		for (const server of this.cfg.servers) {
@@ -827,6 +1225,7 @@ class NtfyEvents {
 		lines.push(
 			`recovery  coldStartWindow=${this.cfg.coldStartWindow || "off"} · recycle=${STREAM_RECYCLE_MS / 60_000}min · gap log ${this.gapPath}`,
 		);
+		lines.push(this.retryLine());
 		lines.push(`queue   ${this.pending.length} pending · last event ${age(this.stats.lastEventAt)} · last batch ${age(this.stats.lastBatchAt)}`);
 		if (this.stats.lastError) lines.push(`last error ${this.stats.lastError} (${age(this.stats.lastErrorAt)})`);
 		const last = this.pending[this.pending.length - 1];
@@ -839,6 +1238,31 @@ class NtfyEvents {
 		let newest = 0;
 		for (const at of Object.values(this.lastFrame)) newest = Math.max(newest, at);
 		return newest ? Math.max(0, Date.now() - newest) : -1;
+	}
+
+	private nudgeSummary(): string {
+		if (!this.nudgeSentAt) return "no";
+		const ago = Math.max(0, Math.round((Date.now() - this.nudgeSentAt) / 1000));
+		return `yes (${this.lastNudgeKind || "?"} ${ago}s ago, ${this.nudges} total)`;
+	}
+
+	/** Retry state for `/ntfy-status`: attempts, next attempt, whether it nudged. */
+	private retryLine(): string {
+		const parts: string[] = [];
+		if (this.cfg.lockRetrySeconds <= 0) parts.push("lock retry off (lockRetrySeconds=0)");
+		else {
+			parts.push(`attempts=${this.retryAttempts}`);
+			parts.push(
+				this.nextRetryAt
+					? `next in ${Math.max(0, Math.round((this.nextRetryAt - Date.now()) / 1000))}s`
+					: "next: not armed",
+			);
+			parts.push(`giveUp=${this.cfg.lockGiveUpSeconds}s (base ${this.cfg.lockRetrySeconds}s)`);
+		}
+		parts.push(`nudged=${this.nudgeSummary()}`);
+		parts.push(`cooldown=${this.cfg.nudgeCooldownSeconds}s`);
+		parts.push(`connectFailures=${this.connectFailures}/${this.cfg.nudgeAfterConnectFailures}`);
+		return `retry   ${parts.join(" · ")}`;
 	}
 
 	/** Flush now (used by /ntfy-status --flush style manual poke). */
@@ -924,8 +1348,11 @@ export default function (pi: ExtensionAPI) {
 		engine.start(ctx);
 		if (engine.idleReason) {
 			// A second engine on one state directory would split the cursor and deliver
-			// duplicates, so it says so and keeps its socket closed.
-			ctx.ui.notify(`ntfy-events ${VERSION}: idle — ${engine.idleReason}`, "info");
+			// duplicates, so it says so and keeps its socket closed — but it no longer
+			// stays that way for life: it re-tries the lock on a timer and nudges once
+			// when that keeps failing.
+			const every = config.lockRetrySeconds > 0 ? `; retrying every ${config.lockRetrySeconds}s` : "";
+			ctx.ui.notify(`ntfy-events ${VERSION}: idle — ${engine.idleReason}${every}`, "info");
 			return;
 		}
 		ctx.ui.notify(
@@ -952,6 +1379,17 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			ctx.ui.notify(engine.describe(), "info");
+		},
+	});
+
+	pi.registerCommand("ntfy-retry", {
+		description: "Re-attempt the engine lock and the streams now (no shell needed)",
+		handler: async (_args, ctx) => {
+			if (!engine) {
+				ctx.ui.notify(`ntfy-events ${VERSION}: idle — ${inactive}`, "info");
+				return;
+			}
+			ctx.ui.notify(engine.retryNow(), "info");
 		},
 	});
 

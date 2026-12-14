@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
 
 import activate from "../extensions/ntfy-events.ts";
 
@@ -31,14 +32,16 @@ interface StubStream {
  * signal errors that call's stream, which is how the extension's own recycler,
  * watchdog and shutdown stop it; `end()` closes it the way a server restart would.
  */
-function stubFetch(lines: string[] = [], status = 200): FetchStub {
+function stubFetch(lines: string[] = [], status: number | (() => number) = 200): FetchStub {
 	const calls: FetchCall[] = [];
 	const streams: StubStream[] = [];
 	const enc = new TextEncoder();
 	globalThis.fetch = (async (input: unknown, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => {
 		calls.push({ url: String(input), headers: init?.headers ?? {} });
-		if (status >= 400) {
-			return { ok: false, status, statusText: "stub", body: null } as unknown as Response;
+		// A getter, so a test can break the server after a healthy connection.
+		const code = typeof status === "function" ? status() : status;
+		if (code >= 400) {
+			return { ok: false, status: code, statusText: "stub", body: null } as unknown as Response;
 		}
 		let own: StubStream | null = null;
 		const body = new ReadableStream<Uint8Array>({
@@ -490,4 +493,190 @@ test("a second engine on one state directory stays idle and fetches nothing", as
 	await waitFor(() => net.calls.length === 2);
 	assert.equal(third.statuses.some((line) => line.includes("idle")), false);
 	await third.stop();
+});
+
+// -------------------------------------- lock retry and escalation to the agent
+
+/** A live process that only owns a pid, standing in for another engine. */
+function liveHolder(t: { after: (fn: () => void) => void }): ChildProcess {
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+	t.after(() => {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already gone */
+		}
+	});
+	return child;
+}
+
+function exited(child: ChildProcess): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+	return new Promise<void>((resolve) => child.once("exit", () => resolve()));
+}
+
+/** A lock file naming a pid this process does not own. */
+function seedLock(dir: string, pid: number) {
+	fs.mkdirSync(path.join(dir, "state"), { recursive: true });
+	fs.writeFileSync(
+		path.join(dir, "state/ntfy-engine.lock"),
+		JSON.stringify({ pid, startedAt: new Date().toISOString(), config: path.join(dir, ".ntfy-events.json") }) + "\n",
+	);
+}
+
+function lockPid(dir: string): number {
+	const held = JSON.parse(fs.readFileSync(path.join(dir, "state/ntfy-engine.lock"), "utf8")) as { pid: number };
+	return held.pid;
+}
+
+/** Run a slash command and return the notice it produced. */
+async function runCommand(s: Awaited<ReturnType<typeof session>>, name: string): Promise<string> {
+	const before = s.notices.length;
+	await s.commands.get(name)!.handler("", s.ctx);
+	assert.ok(s.notices.length > before, `/${name} must notify`);
+	return s.notices[s.notices.length - 1].message;
+}
+
+// 5 — a lost lock is a temporary state
+test("a lost lock is retried until the holder is gone, then the stream starts", async (t) => {
+	cleanEnv(t);
+	const net = stubFetch();
+	const dir = workspace({ ...CONFIG, lockRetrySeconds: 0.05 });
+	const holder = liveHolder(t);
+	seedLock(dir, holder.pid!);
+	const s = await session(dir);
+
+	// Allowed to look, never allowed to steal a lock whose pid is alive.
+	await settle(250);
+	assert.equal(net.calls.length, 0, "a live holder's lock must not be taken over");
+	const idle = await statusText(s);
+	assert.match(idle, /\(idle\)/);
+	assert.match(idle, /attempts=[1-9]/, `retry attempts must be counted, got:\n${idle}`);
+	assert.match(idle, /next in \d+s/, "the next attempt must be visible");
+	assert.match(idle, /nudged=no/, "a short wait must not nudge yet");
+
+	// The other engine exits; the next automatic attempt takes the lock over.
+	holder.kill("SIGKILL");
+	await exited(holder);
+	await waitFor(() => net.calls.length === 1, 4_000);
+	assert.match(net.calls[0].url, /\/json\?since=30m$/, "the recovered engine subscribes, cold window included");
+	assert.equal(lockPid(dir), process.pid, "the live engine owns the lock now");
+	assert.equal((await statusText(s)).includes("(idle)"), false, "no longer idle");
+
+	// The takeover is logged, not just drawn once.
+	const log = fs.readFileSync(path.join(dir, "state/ntfy-recovery.jsonl"), "utf8").trim().split("\n");
+	assert.match(log[log.length - 1], /"kind":"acquired"/);
+	await s.stop();
+});
+
+// 6 — escalation
+test("exhausted retries nudge the agent exactly once, with the evidence to fix it", async (t) => {
+	cleanEnv(t);
+	const net = stubFetch();
+	const dir = workspace({
+		...CONFIG,
+		lockRetrySeconds: 0.02,
+		lockGiveUpSeconds: 0.05,
+		nudgeCooldownSeconds: 3_600,
+		nudgeAfterConnectFailures: 0,
+	});
+	const holder = liveHolder(t);
+	seedLock(dir, holder.pid!);
+	const s = await session(dir);
+
+	await waitFor(() => s.sent.length >= 1, 3_000);
+	assert.equal(s.sent.length, 1, "exactly one nudge, not one per retry");
+	const text = s.sent[0].text;
+	const options = s.sent[0].options as { deliverAs: string; triggerTurn: boolean };
+	assert.equal(options.deliverAs, "followUp");
+	assert.equal(options.triggerTurn, true);
+
+	// It must not read as an ntfy topic event, and must carry the evidence.
+	assert.match(text, /pi-ntfy-events extension/);
+	assert.match(text, /not the owner,/);
+	assert.match(text, /not an ntfy topic/);
+	assert.equal(text.includes("<ntfy "), false, "never look like untrusted topic data");
+	assert.ok(text.includes(path.join(dir, "state/ntfy-engine.lock")), "lock path");
+	assert.ok(text.includes(`pid ${holder.pid}`), "holder pid");
+	assert.ok(text.includes(path.join(dir, ".ntfy-events.json")), "config path");
+	assert.ok(text.includes(path.join(dir, "state")), "state directory");
+	assert.ok(text.includes(path.join(dir, "state/stop")), "the supervised stop file");
+	assert.match(text, /\/ntfy-retry/, "the manual remedy");
+	assert.match(text, /tmux kill-session|systemctl --user stop/, "how to stop the holder");
+	assert.match(text, /pi-ntfy-events 1\.0\.0|version\s+1\.0\.0/);
+	assert.ok(text.length <= 2_000, `nudge must stay under 2000 chars, got ${text.length}`);
+	for (const line of text.split("\n")) assert.ok(line.length <= 100, `line over 100 chars: ${line}`);
+
+	// Another give-up window inside the cooldown: still one nudge.
+	await settle(400);
+	assert.equal(s.sent.length, 1, "the cooldown must keep it to one nudge");
+	assert.equal(net.calls.length, 0, "still nothing to stream while the holder lives");
+	assert.match(await statusText(s), /nudged=yes \(lock/);
+	await s.stop();
+	holder.kill("SIGKILL");
+});
+
+// 7 — reset on recovery
+test("a healthy engine is silent, and taking the lock resets the escalation", async (t) => {
+	cleanEnv(t);
+	let broken = false;
+	const net = stubFetch([], () => (broken ? 500 : 200));
+	const dir = workspace({
+		...CONFIG,
+		lockRetrySeconds: 0.02,
+		lockGiveUpSeconds: 0.02,
+		nudgeCooldownSeconds: 3_600, // would suppress any second nudge
+		nudgeAfterConnectFailures: 1,
+	});
+	const holder = liveHolder(t);
+	seedLock(dir, holder.pid!);
+	const s = await session(dir);
+
+	// 1. Idle long enough to give up and nudge.
+	await waitFor(() => s.sent.length >= 1, 3_000);
+	assert.equal(s.sent.length, 1);
+
+	// 2. The holder leaves: the retry takes the lock, so the engine is healthy and
+	//    stays quiet instead of nudging again.
+	holder.kill("SIGKILL");
+	await exited(holder);
+	await waitFor(() => net.calls.length === 1, 4_000);
+	await settle(200);
+	assert.equal(s.sent.length, 1, "a healthy engine must never nudge");
+	assert.match(await statusText(s), /nudged=no/, "becoming healthy clears the nudge state");
+	assert.match(await statusText(s), /attempts=0/);
+
+	// 3. The server now refuses connections: the stream close plus a failed connect
+	//    is a new incident, so it nudges again although the cooldown is still long.
+	broken = true;
+	net.end();
+	await waitFor(() => s.sent.length === 2, 10_000);
+	assert.match(s.sent[1].text, /every ntfy stream|failing/);
+	assert.match(await statusText(s), /nudged=yes \(stream/);
+	await s.stop();
+});
+
+// 8 — the manual trigger
+test("/ntfy-retry takes a freed lock and subscribes without a shell", async (t) => {
+	cleanEnv(t);
+	const net = stubFetch();
+	const dir = workspace({ ...CONFIG, lockRetrySeconds: 0 }); // no timer: the command is the only path
+	const holder = liveHolder(t);
+	seedLock(dir, holder.pid!);
+	const s = await session(dir);
+	await settle(120);
+	assert.equal(net.calls.length, 0);
+	assert.match(await statusText(s), /lock retry off/);
+
+	// A live holder cannot be taken over by hand either.
+	assert.match(await runCommand(s, "ntfy-retry"), /still idle/);
+	assert.equal(net.calls.length, 0);
+
+	holder.kill("SIGKILL");
+	await exited(holder);
+	assert.match(await runCommand(s, "ntfy-retry"), /lock taken/);
+	await waitFor(() => net.calls.length === 1);
+	assert.match(net.calls[0].url, /\/json\?since=30m$/);
+	assert.equal(lockPid(dir), process.pid);
+	await s.stop();
 });
